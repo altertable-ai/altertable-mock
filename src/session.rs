@@ -15,6 +15,7 @@ use tokio::sync::RwLock;
 use crate::{
     compute_size::ComputeSize,
     flight::schema_extractor::{extract_parameter_schema, extract_schema},
+    object_tags::{self, TagStatement},
     transaction::{ActiveTransaction, EndAction, TransactionId, to_status},
     utils::{MEMORY_DB, SendableString, TEMP_DB, empty_params, escape_identifier, escape_literal},
 };
@@ -77,6 +78,10 @@ impl Session {
         query: impl SendableString,
         transaction_id: Option<TransactionId>,
     ) -> anyhow::Result<Schema> {
+        if let Some(statement) = object_tags::parse(query.as_str()) {
+            statement?;
+            return Ok(object_tags::result_schema());
+        }
         self.spawn_blocking_in_transaction(transaction_id, move |connection| {
             extract_schema(connection, query.as_str())
                 .map_err(|e| anyhow!("Failed to extract schema: {e}"))
@@ -89,6 +94,9 @@ impl Session {
         query: impl SendableString,
         transaction_id: Option<TransactionId>,
     ) -> anyhow::Result<Option<Schema>> {
+        if object_tags::parse(query.as_str()).is_some() {
+            return Ok(None);
+        }
         self.spawn_blocking_in_transaction(transaction_id, move |connection| {
             extract_parameter_schema(connection, query.as_str())
         })
@@ -115,6 +123,10 @@ impl Session {
     where
         P: Params + Send + 'static,
     {
+        if let Some(statement) = object_tags::parse(query.as_str()) {
+            self.run_tag_statement(statement?, transaction_id).await?;
+            return Ok((Arc::new(object_tags::result_schema()), Vec::new()));
+        }
         self.spawn_blocking_in_transaction(transaction_id, move |connection| {
             tracing::debug!("Executing query: {}", query.as_str());
             let mut stmt = connection.prepare(query.as_str())?;
@@ -129,6 +141,10 @@ impl Session {
         query: impl SendableString,
         transaction_id: Option<TransactionId>,
     ) -> anyhow::Result<i64> {
+        if let Some(statement) = object_tags::parse(query.as_str()) {
+            self.run_tag_statement(statement?, transaction_id).await?;
+            return Ok(0);
+        }
         self.spawn_blocking_in_transaction(transaction_id, move |connection| {
             tracing::debug!("Executing query: {}", query.as_str());
             let res = connection
@@ -136,6 +152,25 @@ impl Session {
                 .map_err(|e| anyhow!("Failed to execute query: {e}"))?;
 
             Ok(res as i64)
+        })
+        .await?
+    }
+
+    /// Applies a tag statement now, or when the transaction it runs in commits.
+    async fn run_tag_statement(
+        &self,
+        statement: TagStatement,
+        transaction_id: Option<TransactionId>,
+    ) -> anyhow::Result<()> {
+        let active_transaction = self.active_transaction.clone();
+        self.spawn_blocking_in_transaction(transaction_id.clone(), move |connection| {
+            let Some(tags) = statement.resolve(connection)? else {
+                return Ok(());
+            };
+            match &transaction_id {
+                Some(id) => active_transaction.defer_tags(id, tags),
+                None => object_tags::apply(connection, &[tags]),
+            }
         })
         .await?
     }
@@ -191,9 +226,17 @@ impl Session {
                 };
                 Status::internal(format!("{verb} failed: {e}"))
             })?;
-            active_transaction
+            let deferred_tags = active_transaction
                 .remove(&id)
-                .map_err(|e| to_status(&e, "Failed to clear transaction"))?;
+                .map_err(|e| to_status(&e, "Failed to clear transaction"))?
+                .unwrap_or_default();
+            if matches!(action, EndAction::Commit) && !deferred_tags.is_empty() {
+                object_tags::apply(&conn, &deferred_tags).map_err(|e| {
+                    Status::internal(format!(
+                        "The transaction was committed, but setting its tags failed: {e:#}"
+                    ))
+                })?;
+            }
             Ok(())
         })
         .await
@@ -518,6 +561,132 @@ mod tests {
                 .query_arrow("SELECT * FROM rolled_back_from_temp", empty_params())
                 .await
                 .is_err()
+        );
+    }
+
+    /// Reads a single VARCHAR value.
+    async fn scalar(session: &Session, sql: &'static str) -> Option<String> {
+        let (_, batches) = session.query_arrow(sql, empty_params()).await.unwrap();
+        let batch = batches.iter().find(|b| b.num_rows() > 0)?;
+        let column = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<duckdb::arrow::array::StringArray>()
+            .expect("a VARCHAR column");
+        duckdb::arrow::array::Array::is_valid(column, 0).then(|| column.value(0).to_owned())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tag_statement_runs_outside_a_transaction() {
+        let (session, _data_dir) = test_session();
+        session
+            .execute_with_transaction("CREATE TABLE tagged (id INTEGER)", None)
+            .await
+            .unwrap();
+
+        let schema = session
+            .extract_schema("ALTER TABLE tagged SET TAG layer = 'core'")
+            .await
+            .unwrap();
+        assert_eq!(schema, object_tags::result_schema());
+        let (schema, batches) = session
+            .query_arrow("ALTER TABLE tagged SET TAG layer = 'core'", empty_params())
+            .await
+            .unwrap();
+        assert_eq!(*schema, object_tags::result_schema());
+        assert!(batches.is_empty());
+
+        assert_eq!(
+            scalar(
+                &session,
+                "SELECT tags::VARCHAR FROM duckdb_tables() WHERE table_name = 'tagged'"
+            )
+            .await
+            .as_deref(),
+            Some("{layer=core}")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tag_statement_in_a_transaction_applies_on_commit() {
+        let (session, _data_dir) = test_session();
+        let tx_id = session.begin_transaction().await.unwrap();
+        for sql in [
+            "CREATE TABLE tagged__tmp AS SELECT 1 AS id, 'a@example.com' AS email",
+            "ALTER TABLE tagged__tmp RENAME TO tagged",
+            "ALTER TABLE memory.main.tagged SET TAG layer = 'core'",
+            "ALTER TABLE tagged ALTER COLUMN EMAIL SET TAG pii = 'true'",
+        ] {
+            session
+                .execute_with_transaction(sql, Some(tx_id.clone()))
+                .await
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        let missing_column = session
+            .execute_with_transaction(
+                "ALTER TABLE tagged ALTER COLUMN ghost SET TAG pii = 'true'",
+                Some(tx_id.clone()),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            missing_column.to_string().contains("ghost"),
+            "{missing_column}"
+        );
+        session
+            .end_transaction(&tx_id, EndAction::Commit)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            scalar(
+                &session,
+                "SELECT tags::VARCHAR FROM duckdb_tables() WHERE table_name = 'tagged'"
+            )
+            .await
+            .as_deref(),
+            Some("{layer=core}")
+        );
+        assert_eq!(
+            scalar(
+                &session,
+                "SELECT tags::VARCHAR FROM duckdb_columns() \
+                 WHERE table_name = 'tagged' AND column_name = 'email'"
+            )
+            .await
+            .as_deref(),
+            Some("{pii=true}")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tag_statement_in_a_rolled_back_transaction_is_discarded() {
+        let (session, _data_dir) = test_session();
+        session
+            .execute_with_transaction("CREATE TABLE tagged (id INTEGER)", None)
+            .await
+            .unwrap();
+        let tx_id = session.begin_transaction().await.unwrap();
+        session
+            .execute_with_transaction(
+                "ALTER TABLE tagged SET TAG layer = 'core'",
+                Some(tx_id.clone()),
+            )
+            .await
+            .unwrap();
+        session
+            .end_transaction(&tx_id, EndAction::Rollback)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            scalar(
+                &session,
+                "SELECT tags::VARCHAR FROM duckdb_tables() WHERE table_name = 'tagged'"
+            )
+            .await
+            .as_deref(),
+            Some("{}")
         );
     }
 

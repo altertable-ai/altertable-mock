@@ -1095,6 +1095,27 @@ async fn execute_query(
 
         set_catalog_schema(&conn, catalog.as_deref(), schema.as_deref())?;
 
+        if let Some(tag_statement) = crate::object_tags::parse(&statement) {
+            if let Some(tags) = tag_statement?.resolve(&conn)? {
+                crate::object_tags::apply(&conn, &[tags])?;
+            }
+            let schema = Arc::new(crate::object_tags::result_schema());
+            let columns = schema
+                .fields()
+                .iter()
+                .map(|field| {
+                    Ok(QueryColumn {
+                        name: field.name().clone(),
+                        type_name: arrow_type_to_string(field)?,
+                    })
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            return Ok((
+                columns,
+                vec![duckdb::arrow::array::RecordBatch::new_empty(schema)],
+            ));
+        }
+
         let mut sql = statement.clone();
 
         // Apply limit/offset wrapping if requested

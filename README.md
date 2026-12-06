@@ -23,6 +23,7 @@ Each authenticated user gets their own DuckLake. Its catalog is an in-memory Duc
 - Bulk Arrow record batch ingestion (including upsert / MERGE semantics)
 - Transactions (`BEGIN`, `COMMIT`, `ROLLBACK`)
 - Schema introspection (catalogs, schemas, tables, SQL info)
+- DuckLake object tags (`ALTER ... SET TAG` / `UNSET TAG`), emulated as described below
 
 ## Why use it
 
@@ -72,6 +73,37 @@ DuckDB binds them to named placeholders without changing the statement:
 ```
 
 Missing, unknown, or non-scalar parameters return a query error through the usual response format.
+
+### Object tags
+
+Altertable's DuckLake supports tags on schemas, tables, views and their columns:
+
+```sql
+ALTER TABLE  [IF EXISTS] t SET TAG k = 'v' [, k2 = 'v2' ...];
+ALTER TABLE  [IF EXISTS] t UNSET TAG k [, k2 ...];
+ALTER TABLE  [IF EXISTS] t { ALTER | MODIFY } [COLUMN] c { SET TAG ... | UNSET TAG ... };
+ALTER VIEW   [IF EXISTS] v [{ ALTER | MODIFY } [COLUMN] c] { SET TAG ... | UNSET TAG ... };
+ALTER SCHEMA [IF EXISTS] s { SET TAG ... | UNSET TAG ... };
+```
+
+The public DuckLake extension cannot parse these statements yet, so the mock handles them itself.
+It writes the tag rows into the catalog's DuckLake metadata, in a new snapshot, the way
+`COMMENT ON` stores comments. The tags then appear in the `tags` column of `duckdb_schemas()`,
+`duckdb_tables()`, `duckdb_views()` and `duckdb_columns()`:
+
+```sql
+SELECT column_name, tags FROM duckdb_columns() WHERE table_name = 't';
+```
+
+The emulation follows the real behavior, with these differences:
+
+- Stock DuckDB never shows schema and view-column tags. Each connection gets temporary
+  `duckdb_schemas()` and `duckdb_columns()` macros that add them for the `memory` catalog. The
+  built-in functions stay available as `system.main.duckdb_schemas()` and
+  `system.main.duckdb_columns()`.
+- In an explicit transaction, the statement is checked right away but written after the
+  transaction commits, in a snapshot of its own. A rollback discards it.
+- Tag statements must be sent on their own, not in a multi-statement script.
 
 ### Options
 

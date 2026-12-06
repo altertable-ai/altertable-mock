@@ -4,6 +4,8 @@ use anyhow::anyhow;
 use bytes::Bytes;
 use tonic::Status;
 
+use crate::object_tags::ResolvedTags;
+
 pub type TransactionId = Bytes;
 
 pub const TRANSACTION_ALREADY_ACTIVE_MESSAGE: &str =
@@ -38,6 +40,8 @@ pub enum EndAction {
 
 struct OpenTransaction {
     id: TransactionId,
+    /// Tag changes to apply once the transaction commits (see `crate::object_tags`).
+    deferred_tags: Vec<ResolvedTags>,
 }
 
 #[derive(Clone, Default)]
@@ -51,7 +55,10 @@ impl ActiveTransaction {
         if guard.is_some() {
             return Err(anyhow!(TransactionAlreadyActive));
         }
-        *guard = Some(OpenTransaction { id });
+        *guard = Some(OpenTransaction {
+            id,
+            deferred_tags: Vec::new(),
+        });
         Ok(())
     }
 
@@ -73,14 +80,24 @@ impl ActiveTransaction {
         Ok(self.lock()?.as_ref().is_some_and(|tx| tx.id == *id))
     }
 
-    pub fn remove(&self, id: &TransactionId) -> anyhow::Result<bool> {
+    /// Queues tag changes on the open transaction `id`.
+    pub fn defer_tags(&self, id: &TransactionId, tags: ResolvedTags) -> anyhow::Result<()> {
+        match self.lock()?.as_mut() {
+            Some(tx) if tx.id == *id => {
+                tx.deferred_tags.push(tags);
+                Ok(())
+            }
+            _ => Err(anyhow!(TransactionNotFound)),
+        }
+    }
+
+    /// Closes transaction `id` and returns the tag changes it queued, or `None` if it is not
+    /// the open transaction.
+    pub fn remove(&self, id: &TransactionId) -> anyhow::Result<Option<Vec<ResolvedTags>>> {
         let mut guard = self.lock()?;
         match guard.as_ref() {
-            Some(tx) if tx.id == *id => {
-                *guard = None;
-                Ok(true)
-            }
-            _ => Ok(false),
+            Some(tx) if tx.id == *id => Ok(guard.take().map(|tx| tx.deferred_tags)),
+            _ => Ok(None),
         }
     }
 

@@ -3,6 +3,7 @@ mod ducklake;
 mod extensions;
 mod flight;
 mod lakehouse;
+mod object_tags;
 mod product_analytics;
 mod session;
 mod transaction;

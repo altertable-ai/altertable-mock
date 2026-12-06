@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 use altertable_mock_e2e::{MockContainer, PASSWORD};
 use arrow_array::RecordBatch;
 use arrow_cast::pretty::pretty_format_batches;
+use arrow_flight::sql::EndTransaction;
 use arrow_flight::sql::client::FlightSqlServiceClient;
 use futures::TryStreamExt;
 use tonic::transport::{Channel, Endpoint};
@@ -120,5 +121,66 @@ async fn rejects_bad_credentials(mock: &MockContainer) {
             .to_string()
             .contains("valid authentication credentials"),
         "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn flight_sql_object_tags() {
+    let mock = MockContainer::start(&[USER]);
+    runtime().block_on(object_tags(&mock));
+}
+
+/// Tags set in a transaction, the way dbt-altertable sets them, appear once it commits.
+async fn object_tags(mock: &MockContainer) {
+    let mut client = connect(mock).await;
+
+    let transaction = client.begin_transaction().await.unwrap();
+    for sql in [
+        "CREATE TABLE users__tmp AS SELECT 1 AS id, 'a@example.com' AS email",
+        "ALTER TABLE users__tmp RENAME TO users",
+        "ALTER TABLE memory.main.users SET TAG layer = 'core'",
+        "ALTER TABLE memory.main.users ALTER COLUMN email SET TAG pii = 'true'",
+    ] {
+        client
+            .execute_update(sql.to_owned(), Some(transaction.clone()))
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    client
+        .end_transaction(transaction, EndTransaction::Commit)
+        .await
+        .unwrap();
+
+    // A query outside a transaction applies the tag right away.
+    query(&mut client, "ALTER TABLE users SET TAG owner = 'alice'").await;
+
+    assert_eq!(
+        query(
+            &mut client,
+            "SELECT column_name, tags FROM duckdb_columns() \
+             WHERE table_name = 'users' ORDER BY column_index"
+        )
+        .await,
+        "\
++-------------+-------------+
+| column_name | tags        |
++-------------+-------------+
+| id          | {}          |
+| email       | {pii: true} |
++-------------+-------------+"
+    );
+    assert_eq!(
+        query(
+            &mut client,
+            "SELECT tags['layer'] AS layer, tags['owner'] AS owner \
+             FROM duckdb_tables() WHERE table_name = 'users'"
+        )
+        .await,
+        "\
++-------+-------+
+| layer | owner |
++-------+-------+
+| core  | alice |
++-------+-------+"
     );
 }

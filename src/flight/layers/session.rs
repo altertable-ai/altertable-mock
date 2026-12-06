@@ -82,11 +82,11 @@ impl AsyncInterceptor for SessionMiddleware {
                     get_or_create_lakehouse(key.0.clone(), lakehouse_store.clone()).await?;
                 #[allow(clippy::result_large_err)]
                 let new_conn = tokio::task::spawn_blocking(move || {
-                    lakehouse
+                    let lakehouse = lakehouse
                         .lock()
-                        .map_err(|e| Status::internal(format!("Failed to lock connection: {e}")))?
-                        .try_clone()
-                        .map_err(|e| Status::internal(format!("Failed to clone connection: {e}")))
+                        .map_err(|e| Status::internal(format!("Failed to lock connection: {e}")))?;
+                    crate::ducklake::clone_connection(&lakehouse)
+                        .map_err(|e| Status::internal(format!("{e:#}")))
                 })
                 .await
                 .map_err(|e| Status::internal(format!("Failed to clone connection: {e}")))??;
