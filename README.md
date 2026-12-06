@@ -97,10 +97,10 @@ SELECT column_name, tags FROM duckdb_columns() WHERE table_name = 't';
 
 The emulation follows the real behavior, with these differences:
 
-- Stock DuckDB never shows schema and view-column tags. Each connection gets temporary
-  `duckdb_schemas()` and `duckdb_columns()` macros that add them for the `memory` catalog. The
-  built-in functions stay available as `system.main.duckdb_schemas()` and
-  `system.main.duckdb_columns()`.
+- Stock DuckDB does not load schema and view-column tags, so each connection gets temporary
+  `duckdb_schemas()` and `duckdb_columns()` macros that add them. These macros cover the
+  `memory` catalog only, and the built-in `system.main.duckdb_schemas()` and
+  `system.main.duckdb_columns()` still show these tags as empty.
 - In an explicit transaction, the statement is checked right away but written after the
   transaction commits, in a snapshot of its own. A rollback discards it.
 - Tag statements must be sent on their own, not in a multi-statement script.
