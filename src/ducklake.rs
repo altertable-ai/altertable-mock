@@ -81,7 +81,16 @@ fn attach(connection: &Connection, data_path: &Path) -> anyhow::Result<()> {
              USE \"{catalog}\";"
         ))
         .context("failed to attach in-memory DuckLake")?;
-    Ok(())
+    crate::object_tags::install_catalog_functions(connection, MEMORY_DB)
+}
+
+/// Opens another connection to the same database, with the lakehouse's per-connection setup.
+pub fn clone_connection(connection: &Connection) -> anyhow::Result<Connection> {
+    let clone = connection
+        .try_clone()
+        .context("failed to clone connection")?;
+    crate::object_tags::install_catalog_functions(&clone, MEMORY_DB)?;
+    Ok(clone)
 }
 
 #[cfg(test)]

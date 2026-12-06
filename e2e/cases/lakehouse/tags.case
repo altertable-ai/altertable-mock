@@ -1,0 +1,108 @@
+# DuckLake object tags. The mock emulates `ALTER ... SET TAG` / `UNSET TAG` by writing DuckLake's
+# tag metadata, so tags read back through the `tags` column of DuckDB's catalog functions.
+
+statement ok
+CREATE SCHEMA sales
+
+statement ok
+CREATE TABLE sales.orders (id INTEGER, "Email" VARCHAR)
+
+statement ok
+CREATE VIEW sales.v_orders AS SELECT * FROM sales.orders
+
+query
+ALTER TABLE sales.orders SET TAG owner = 'alice', governance.tier = 'gold'
+----
+[{"name":"Success","type":"BOOLEAN"}]
+
+query
+ALTER TABLE sales.orders ALTER COLUMN email SET TAG pii = 'true'
+----
+[{"name":"Success","type":"BOOLEAN"}]
+
+query
+ALTER VIEW memory.sales.v_orders SET TAG layer = 'presentation'
+----
+[{"name":"Success","type":"BOOLEAN"}]
+
+query
+SELECT table_name, tags['owner'] AS owner, tags['governance.tier'] AS tier FROM duckdb_tables() WHERE schema_name = 'sales'
+----
+[{"name":"table_name","type":"VARCHAR"},{"name":"owner","type":"VARCHAR"},{"name":"tier","type":"VARCHAR"}]
+["orders","alice","gold"]
+
+query
+SELECT column_name, tags FROM duckdb_columns() WHERE table_name = 'orders' ORDER BY column_index
+----
+[{"name":"column_name","type":"VARCHAR"},{"name":"tags","type":"MAP"}]
+["id",{}]
+["Email",{"pii":"true"}]
+
+query
+SELECT view_name, tags FROM duckdb_views() WHERE schema_name = 'sales'
+----
+[{"name":"view_name","type":"VARCHAR"},{"name":"tags","type":"MAP"}]
+["v_orders",{"layer":"presentation"}]
+
+query
+ALTER VIEW sales.v_orders ALTER COLUMN email SET TAG pii = 'true'
+----
+[{"name":"Success","type":"BOOLEAN"}]
+
+query
+ALTER SCHEMA sales SET TAG team = 'data'
+----
+[{"name":"Success","type":"BOOLEAN"}]
+
+# Stock DuckDB does not show schema and view-column tags: the mock's own `duckdb_schemas()` and
+# `duckdb_columns()` add them.
+query
+SELECT table_name, column_name, tags FROM duckdb_columns() WHERE table_name = 'v_orders' ORDER BY column_index
+----
+[{"name":"table_name","type":"VARCHAR"},{"name":"column_name","type":"VARCHAR"},{"name":"tags","type":"MAP"}]
+["v_orders","id",{}]
+["v_orders","Email",{"pii":"true"}]
+
+query
+SELECT schema_name, tags FROM duckdb_schemas() WHERE database_name = 'memory' ORDER BY schema_name
+----
+[{"name":"schema_name","type":"VARCHAR"},{"name":"tags","type":"MAP"}]
+["main",{}]
+["sales",{"team":"data"}]
+
+query
+ALTER TABLE sales.orders UNSET TAG owner
+----
+[{"name":"Success","type":"BOOLEAN"}]
+
+query
+SELECT tags FROM duckdb_tables() WHERE table_name = 'orders'
+----
+[{"name":"tags","type":"MAP"}]
+[{"governance.tier":"gold"}]
+
+# A missing object is an error unless `IF EXISTS` is given. A missing column always is.
+query
+ALTER TABLE sales.missing SET TAG owner = 'alice'
+----
+{"error":"Catalog Error: Table with name sales.missing does not exist!"}
+
+query
+ALTER TABLE IF EXISTS sales.missing SET TAG owner = 'alice'
+----
+[{"name":"Success","type":"BOOLEAN"}]
+
+query
+ALTER TABLE IF EXISTS sales.orders ALTER COLUMN missing SET TAG pii = 'true'
+----
+{"error":"Catalog Error: Table \"orders\" does not have a column with name \"missing\""}
+
+query
+ALTER TABLE sales.orders SET TAG owner = NULL
+----
+{"error":"Parser Error: tag \"owner\" cannot be set to NULL, use UNSET TAG to remove it"}
+
+query
+ALTER TABLE sales.orders SET TAG comment = 'use COMMENT ON'
+----
+{"error":"Parser Error: the \"comment\" tag is reserved, use COMMENT ON instead"}
