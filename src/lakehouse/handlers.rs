@@ -284,31 +284,21 @@ pub async fn get_query(
     }
 }
 
-#[derive(Deserialize)]
-pub struct CancelQueryParams {
-    pub session_id: String,
-}
-
+/// Cancels by query id alone, like the API: a `session_id` sent by older clients is ignored.
 pub async fn delete_query(
     State(state): State<LakehouseState>,
     Path(query_id): Path<Uuid>,
-    Query(params): Query<CancelQueryParams>,
     Extension(_identity): Extension<Identity>,
 ) -> Response {
     let store = state.query_store.read().await;
-    match store.get(&query_id) {
-        None => StatusCode::NOT_FOUND.into_response(),
-        Some(log) if log.session_id != params.session_id => axum::Json(CancelQueryResponse {
-            cancelled: false,
-            message: "Session ID does not match".to_owned(),
-        })
-        .into_response(),
-        Some(_) => axum::Json(CancelQueryResponse {
-            cancelled: true,
-            message: "Query cancelled".to_owned(),
-        })
-        .into_response(),
+    if !store.contains_key(&query_id) {
+        return (StatusCode::NOT_FOUND, "Query not found").into_response();
     }
+    axum::Json(CancelQueryResponse {
+        cancelled: true,
+        message: "Query cancellation requested".to_owned(),
+    })
+    .into_response()
 }
 
 // ── /validate ─────────────────────────────────────────────────────────────────
@@ -2150,7 +2140,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method(Method::DELETE)
-                    .uri(format!("/query/{unknown}?session_id=x"))
+                    .uri(format!("/query/{unknown}"))
                     .header(header::AUTHORIZATION, basic_auth_header())
                     .body(Body::empty())
                     .unwrap(),
@@ -2158,53 +2148,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-    }
-
-    #[tokio::test]
-    async fn delete_query_session_mismatch_returns_cancelled_false() {
-        let state = make_state();
-        let query_id = uuid::Uuid::new_v4().to_string();
-        let body = serde_json::json!({
-            "statement": "SELECT 1",
-            "query_id": query_id,
-            "session_id": "real-session"
-        });
-
-        make_router(state.clone())
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri("/query")
-                    .header(header::AUTHORIZATION, basic_auth_header())
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(body.to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        let resp = make_router(state)
-            .oneshot(
-                Request::builder()
-                    .method(Method::DELETE)
-                    .uri(format!("/query/{query_id}?session_id=wrong-session"))
-                    .header(header::AUTHORIZATION, basic_auth_header())
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(resp.status(), StatusCode::OK);
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
             .unwrap();
-        let result: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(result["cancelled"], false);
+        assert_eq!(&bytes[..], b"Query not found");
     }
 
     #[tokio::test]
-    async fn delete_query_matching_session_returns_cancelled_true() {
+    async fn delete_query_known_id_returns_cancelled_true() {
         let state = make_state();
         let query_id = uuid::Uuid::new_v4().to_string();
         let body = serde_json::json!({
@@ -2230,7 +2181,50 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method(Method::DELETE)
-                    .uri(format!("/query/{query_id}?session_id=my-session"))
+                    .uri(format!("/query/{query_id}"))
+                    .header(header::AUTHORIZATION, basic_auth_header())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let result: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(result["cancelled"], true);
+    }
+
+    #[tokio::test]
+    async fn delete_query_ignores_legacy_session_id() {
+        let state = make_state();
+        let query_id = uuid::Uuid::new_v4().to_string();
+        let body = serde_json::json!({
+            "statement": "SELECT 1",
+            "query_id": query_id,
+            "session_id": "my-session"
+        });
+
+        make_router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/query")
+                    .header(header::AUTHORIZATION, basic_auth_header())
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let resp = make_router(state)
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/query/{query_id}?session_id=another-session"))
                     .header(header::AUTHORIZATION, basic_auth_header())
                     .body(Body::empty())
                     .unwrap(),
