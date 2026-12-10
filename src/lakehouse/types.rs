@@ -163,6 +163,8 @@ pub struct QueryLog {
     pub error: Option<String>,
     pub requested_by: Option<String>,
     pub user_agent: Option<String>,
+    pub threads: usize,
+    pub fingerprint: Option<i64>,
 }
 
 // --- Query streaming header (first NDJSON line) ---

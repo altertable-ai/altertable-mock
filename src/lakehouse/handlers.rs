@@ -15,6 +15,7 @@ use chrono::Utc;
 use duckdb::Connection;
 use serde::Deserialize;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::flight::layers::auth::Identity;
@@ -63,6 +64,16 @@ const MOCK_WORKER_SLUG: &str = "altertable-mock";
 
 // ── /query ────────────────────────────────────────────────────────────────────
 
+// shortcut: hashes the statement text, so unlike the API it does not fold literals or return
+// null for DDL. Port the API's normalized SQL fingerprint if a client starts depending on its value.
+fn fingerprint(statement: &str) -> i64 {
+    let digest = Sha256::digest(statement.as_bytes());
+    let prefix: [u8; 8] = digest[..8]
+        .try_into()
+        .expect("SHA-256 digests are 32 bytes");
+    i64::from_be_bytes(prefix)
+}
+
 pub async fn post_query(
     State(state): State<LakehouseState>,
     Extension(identity): Extension<Identity>,
@@ -108,12 +119,15 @@ pub async fn post_query(
         end_time: None,
         duration_ms: None,
         query: statement.clone(),
-        client_interface: "HttpQuery".to_owned(),
+        client_interface: "HTTP".to_owned(),
         visible,
         session_id: session_id.clone(),
         error: None,
         requested_by: requested_by.clone(),
         user_agent: None,
+        // The API runs HTTP queries on compute size L by default, which has 16 threads.
+        threads: 16,
+        fingerprint: None,
     };
 
     // Execute query in blocking thread
@@ -132,6 +146,7 @@ pub async fn post_query(
     let duration_ms = (end_time - start_time).num_milliseconds();
     log.end_time = Some(end_time);
     log.duration_ms = Some(duration_ms);
+    log.fingerprint = Some(fingerprint(&log.query));
 
     state
         .query_store
@@ -2128,6 +2143,9 @@ mod tests {
             .unwrap();
         let log: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(log["query"], "SELECT 1");
+        assert_eq!(log["client_interface"], "HTTP");
+        assert_eq!(log["threads"], 16);
+        assert!(log["fingerprint"].is_i64());
     }
 
     // ── DELETE /query/{query_id} ──────────────────────────────────────────────
