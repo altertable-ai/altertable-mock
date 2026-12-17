@@ -1,5 +1,57 @@
+use std::path::Path;
+use std::sync::OnceLock;
+
 use anyhow::Context;
-use duckdb::Connection;
+use duckdb::{Config, Connection};
+
+/// The `--duckdb-init-sql` file, read once at startup.
+static INIT_SQL: OnceLock<String> = OnceLock::new();
+
+/// Reads the `--duckdb-init-sql` file. Call it once, before any lakehouse opens.
+pub fn set_init_sql_file(path: &Path) -> anyhow::Result<()> {
+    let sql = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read DuckDB init SQL {}", path.display()))?;
+    INIT_SQL
+        .set(sql)
+        .map_err(|_| anyhow::anyhow!("the DuckDB init SQL is already set"))
+}
+
+/// The `--duckdb-init-sql` file's contents, when one was given.
+pub fn init_sql() -> Option<&'static str> {
+    INIT_SQL.get().map(String::as_str)
+}
+
+/// Configuration of a lakehouse database. An init SQL loads extensions by path, and those are
+/// not signed, as with the extensions Altertable builds itself.
+pub fn lakehouse_config(init_sql: Option<&str>) -> anyhow::Result<Config> {
+    let config = Config::default();
+    match init_sql {
+        Some(_) => config
+            .allow_unsigned_extensions()
+            .context("failed to allow unsigned extensions"),
+        None => Ok(config),
+    }
+}
+
+/// Loads a lakehouse's extensions: runs the init SQL when one is given, and otherwise installs
+/// and loads DuckLake and semantic_layer.
+pub fn load_lakehouse_extensions(
+    connection: &Connection,
+    init_sql: Option<&str>,
+) -> anyhow::Result<()> {
+    if let Some(sql) = init_sql {
+        return connection
+            .execute_batch(sql)
+            .context("failed to run the DuckDB init SQL");
+    }
+    load_ducklake(connection)?;
+    load_semantic_layer(connection)
+}
+
+/// Loads JSON, which DuckDB builds in: `INSTALL` runs only when it is not.
+pub fn load_json(connection: &Connection) -> anyhow::Result<()> {
+    install_and_load(connection, "json", "INSTALL json")
+}
 
 pub fn load_ducklake(connection: &Connection) -> anyhow::Result<()> {
     install_and_load(connection, "ducklake", "INSTALL ducklake")

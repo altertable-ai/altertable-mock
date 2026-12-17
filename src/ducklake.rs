@@ -43,6 +43,11 @@ impl SharedLakehouse {
 /// is a normal file in that directory: a path such as `:memory:session` is not
 /// an in-memory database and DuckDB creates a file with that name.
 pub fn open() -> anyhow::Result<(Connection, DataDir)> {
+    open_with(crate::extensions::init_sql())
+}
+
+/// Opens a lakehouse whose extensions the given init SQL loads, or the built-in ones without it.
+fn open_with(init_sql: Option<&str>) -> anyhow::Result<(Connection, DataDir)> {
     let root = std::env::temp_dir().join(format!("altertable-mock-{}", uuid::Uuid::now_v7()));
     let data_path = root.join("data");
     std::fs::create_dir_all(&data_path).with_context(|| {
@@ -53,14 +58,15 @@ pub fn open() -> anyhow::Result<(Connection, DataDir)> {
     })?;
 
     let shell_path = root.join("session.duckdb");
-    let connection = Connection::open(&shell_path).with_context(|| {
+    let config = crate::extensions::lakehouse_config(init_sql)?;
+    let connection = Connection::open_with_flags(&shell_path, config).with_context(|| {
         format!(
             "failed to open DuckDB session database {}",
             shell_path.display()
         )
     })?;
 
-    if let Err(err) = attach(&connection, &data_path) {
+    if let Err(err) = attach(&connection, &data_path, init_sql) {
         drop(connection);
         let _ = std::fs::remove_dir_all(&root);
         return Err(err);
@@ -69,9 +75,8 @@ pub fn open() -> anyhow::Result<(Connection, DataDir)> {
     Ok((connection, DataDir { path: root }))
 }
 
-fn attach(connection: &Connection, data_path: &Path) -> anyhow::Result<()> {
-    crate::extensions::load_ducklake(connection)?;
-    crate::extensions::load_semantic_layer(connection)?;
+fn attach(connection: &Connection, data_path: &Path, init_sql: Option<&str>) -> anyhow::Result<()> {
+    crate::extensions::load_lakehouse_extensions(connection, init_sql)?;
 
     let catalog = escape_identifier(MEMORY_DB);
     let data_path = escape_literal(&data_path.to_string_lossy());
@@ -149,5 +154,50 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(unique.contains("not supported in DuckLake"), "{unique}");
+    }
+
+    #[test]
+    fn init_sql_replaces_the_built_in_extension_loads() {
+        let init_sql = "INSTALL ducklake; LOAD ducklake;
+                        INSTALL semantic_layer FROM community; LOAD semantic_layer;
+                        SET VARIABLE init_sql_ran = 42;";
+        let (connection, _data_dir) = open_with(Some(init_sql)).unwrap();
+
+        let ran: i32 = connection
+            .query_row("SELECT getvariable('init_sql_ran')", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(ran, 42);
+        let unsigned: bool = connection
+            .query_row(
+                "SELECT current_setting('allow_unsigned_extensions')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(unsigned);
+    }
+
+    #[test]
+    fn keeps_signed_extensions_without_init_sql() {
+        let (connection, _data_dir) = open_with(None).unwrap();
+        let unsigned: bool = connection
+            .query_row(
+                "SELECT current_setting('allow_unsigned_extensions')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!unsigned);
+    }
+
+    #[test]
+    fn reports_a_failing_init_sql() {
+        let Err(err) = open_with(Some("LOAD '/nonexistent/missing.duckdb_extension';")) else {
+            panic!("the init SQL should fail");
+        };
+        assert!(
+            format!("{err:#}").contains("failed to run the DuckDB init SQL"),
+            "{err:#}"
+        );
     }
 }

@@ -78,6 +78,11 @@ struct Args {
         value_delimiter = ','
     )]
     _environment: Vec<String>,
+
+    /// SQL file each lakehouse database runs instead of loading DuckLake and semantic_layer.
+    /// Lakehouse databases then allow unsigned extensions.
+    #[arg(long, env = "ALTERTABLE_MOCK_DUCKDB_INIT_SQL")]
+    duckdb_init_sql: Option<std::path::PathBuf>,
 }
 
 #[tokio::main]
@@ -92,6 +97,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let args = Args::parse();
+
+    if let Some(path) = &args.duckdb_init_sql {
+        extensions::set_init_sql_file(path)?;
+        // Lakehouses open on first use: open one now, so a failing init SQL stops the server.
+        let _lakehouse = tokio::task::spawn_blocking(ducklake::open).await??;
+        info!(
+            "Lakehouse databases run the DuckDB init SQL {}",
+            path.display()
+        );
+    }
 
     let tokens: Arc<std::collections::HashSet<flight::layers::auth::Identity>> = Arc::new(
         args.user
