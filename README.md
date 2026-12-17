@@ -275,7 +275,7 @@ To run the mock on a DuckDB build of your own, link it at build time and load it
    LOAD '/opt/duckdb/extensions/semantic_layer.duckdb_extension';
    ```
 
-Each lakehouse database runs the file once, when it opens, in place of `INSTALL`/`LOAD` of DuckLake and semantic_layer. The file must load DuckLake, which lakehouses attach. Lakehouse databases then allow unsigned extensions, so the file can load extensions that are not signed. The server opens one lakehouse at startup and exits if the file fails. Extensions built for another DuckDB build do not load into stock DuckDB, and stock extensions may crash a build that changes DuckDB's ABI.
+Each lakehouse database runs the file once, when it opens, in place of `INSTALL`/`LOAD` of DuckLake and semantic_layer. The file must load DuckLake, which lakehouses attach. Load extensions that change the parser, such as semantic_layer, last: statements after one in the same file can fail to parse the first time it loads. Lakehouse databases then allow unsigned extensions, so the file can load extensions that are not signed. The server opens one lakehouse at startup and exits if the file fails. Extensions built for another DuckDB build do not load into stock DuckDB, and stock extensions may crash a build that changes DuckDB's ABI.
 
 ## End-to-end tests
 

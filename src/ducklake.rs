@@ -158,9 +158,11 @@ mod tests {
 
     #[test]
     fn init_sql_replaces_the_built_in_extension_loads() {
-        let init_sql = "INSTALL ducklake; LOAD ducklake;
-                        INSTALL semantic_layer FROM community; LOAD semantic_layer;
-                        SET VARIABLE init_sql_ran = 42;";
+        // Stock DuckDB can fail to parse the statements that follow the first load of
+        // semantic_layer in a batch, so the marker comes first.
+        let init_sql = "SET VARIABLE init_sql_ran = 42;
+                        INSTALL ducklake; LOAD ducklake;
+                        INSTALL semantic_layer FROM community; LOAD semantic_layer;";
         let (connection, _data_dir) = open_with(Some(init_sql)).unwrap();
 
         let ran: i32 = connection
