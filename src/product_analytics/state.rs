@@ -14,8 +14,7 @@ pub struct EnvironmentState {
 impl EnvironmentState {
     pub fn new() -> Self {
         let conn = Connection::open_in_memory().expect("Failed to open DuckDB in memory");
-        conn.execute_batch("INSTALL json; LOAD json;")
-            .expect("Failed to install and load JSON extension");
+        crate::extensions::load_json(&conn).expect("Failed to load the JSON extension");
         let state = Self {
             conn: Arc::new(Mutex::new(conn)),
         };

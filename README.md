@@ -114,6 +114,7 @@ The emulation follows the real behavior, with these differences:
 | `--analytics-port` | `-a`  | `ALTERTABLE_MOCK_ANALYTICS_PORT` | `15001`      | Port for the Product Analytics REST (HTTP) server                                                                                                                                           |
 | `--user`           | `-u`  | `ALTERTABLE_MOCK_USERS`          | —            | `username:password` pairs (repeatable, or comma-separated via env var)                                                                                                                      |
 | `--api-key`        | `-k`  | `ALTERTABLE_MOCK_API_KEYS`       | —            | API keys for the Product Analytics server (repeatable, or comma-separated via env var)                                                                                                      |
+| `--duckdb-init-sql` | —    | `ALTERTABLE_MOCK_DUCKDB_INIT_SQL` | —           | SQL file each lakehouse database runs instead of loading DuckLake and semantic_layer. Lakehouse databases then allow unsigned extensions. See [Using another DuckDB build](#using-another-duckdb-build) |
 
 **Examples:**
 
@@ -260,6 +261,21 @@ The build links stock DuckDB 2.0.1, downloaded from the version pinned by `duckd
 ```bash
 cargo build --release
 ```
+
+### Using another DuckDB build
+
+To run the mock on a DuckDB build of your own, link it at build time and load its extensions with an init SQL:
+
+1. Build with `DUCKDB_LIB_DIR` (and `DUCKDB_INCLUDE_DIR`) pointing at that build's `libduckdb`. The binary links it dynamically, so it also has to be found at run time, for example in `/usr/local/lib` or through `LD_LIBRARY_PATH`.
+2. Start the mock with `--duckdb-init-sql` (or `ALTERTABLE_MOCK_DUCKDB_INIT_SQL`) naming a SQL file, such as:
+
+   ```sql
+   SET extension_directory = '/opt/duckdb/extensions';
+   LOAD '/opt/duckdb/extensions/ducklake.duckdb_extension';
+   LOAD '/opt/duckdb/extensions/semantic_layer.duckdb_extension';
+   ```
+
+Each lakehouse database runs the file once, when it opens, in place of `INSTALL`/`LOAD` of DuckLake and semantic_layer. The file must load DuckLake, which lakehouses attach. Load extensions that change the parser, such as semantic_layer, last: statements after one in the same file can fail to parse the first time it loads. Lakehouse databases then allow unsigned extensions, so the file can load extensions that are not signed. The server opens one lakehouse at startup and exits if the file fails. Extensions built for another DuckDB build do not load into stock DuckDB, and stock extensions may crash a build that changes DuckDB's ABI.
 
 ## End-to-end tests
 
