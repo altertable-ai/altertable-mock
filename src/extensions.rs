@@ -22,7 +22,7 @@ pub fn init_sql() -> Option<&'static str> {
 }
 
 /// Configuration of a lakehouse database. An init SQL loads extensions by path, and those are
-/// not signed, as with the extensions Altertable builds itself.
+/// often not signed.
 pub fn lakehouse_config(init_sql: Option<&str>) -> anyhow::Result<Config> {
     let config = Config::default();
     match init_sql {
